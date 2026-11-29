@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VR Swing Demo</title>
+<style>
+  html,body{margin:0;height:100%;background:#c8ced6;overflow:hidden;font-family:system-ui,sans-serif;color:#1d2229}
+  canvas{display:block}
+  #ui{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(200,206,214,.6);z-index:5}
+  #card{max-width:560px;padding:22px 26px;background:rgba(30,34,42,.94);color:#e6e9ee;border:1px solid #6b7480;border-radius:12px;line-height:1.5}
+  #card h1{margin:0 0 8px;font-size:22px;color:#fff}
+  #card small{opacity:.8}
+  #vrBtn,#deskBtn{margin:10px 8px 0 0;padding:12px 22px;font-size:16px;border:0;border-radius:8px;cursor:pointer;font-weight:700}
+  #vrBtn{background:#e6e9ee;color:#1d2229}
+  #vrBtn:disabled{background:#555b64;color:#9aa1ab;cursor:not-allowed}
+  #deskBtn{background:#4a5260;color:#fff}
+  #hud{position:fixed;left:10px;top:10px;font:bold 15px monospace;color:#1d2229;text-shadow:0 0 3px #fff;z-index:4;white-space:pre;pointer-events:none}
+  #err{position:fixed;left:10px;right:10px;bottom:10px;display:none;background:rgba(120,0,0,.9);color:#fff;font:12px monospace;padding:8px 10px;border-radius:6px;white-space:pre-wrap;z-index:9;max-height:30vh;overflow:auto}
+  #xh{position:fixed;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border:2px solid #2a9d55;border-radius:50%;display:none;z-index:4;pointer-events:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="hud"></div>
+<div id="xh"></div>
+<div id="err"></div>
+<div id="ui"><div id="card">
+  <h1>🕸️ VR Swing Demo</h1>
+  <div id="msg">WebXR kontrol ediliyor…</div>
+  <button id="vrBtn" disabled>VR'A GİR</button><button id="deskBtn">Masaüstü Test</button>
+  <p><small><b>VR:</b> Grip = ağ at/bırak (iki el = iki ağ) · A/X basılı tut = şarjlı zıplama, bırak = zıpla · Ağ bağlıyken A/X = dash (yerde) / boost (havada) · Ağdaki elini geri çek = ivmelen · İki ağ bağlıyken iki elini hızla geri çek = sapan · Sol çubuk = yürü.<br>
+  <b>Masaüstü:</b> Tıkla (fare kilidi) · WASD · Sol tık = sol ağ, Sağ tık = sağ ağ · Space (basılı tut) = şarjlı zıplama · E / Shift (basılı) = ağı geri çek · Q / F = sapan (iki ağ bağlıyken).</small></p>
+</div></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ================== AYARLAR ================== */
+const EYE = 1.6, H = 1.2, G = 20;
+const JUMP_NORMAL = 8.5;                 // kısa basış
+const CHARGE_T0 = 0.35, CHARGE_T1 = 0.8; // tam şarj aralığı (sn)
+const JUMP_CHARGED_MIN = 17, JUMP_CHARGED_MAX = 25; // şarjlı zıplama hız bandı (m/sn). Daha ılımlı: 12 / 14.7
+const PULL_THR = 1.6;                    // kontrolcü geri çekme eşiği (m/sn)
+const PULL_ACC_MAX = 28;                 // en yüksek pull ivmesi (m/sn²)
+const SLING_THR = 2.2;                   // sapan için iki elin ortalama geri çekme hızı
+const ROPE_COLOR = 0xffffff, ROPE_RADIUS = 0.025;
+
+/* ---------- Hata gösterimi ---------- */
+const errEl = document.getElementById('err');
+function showErr(m){ errEl.style.display='block'; errEl.textContent = (errEl.textContent+'\n'+m).slice(-700); console.error(m); }
+window.addEventListener('error', e => showErr('Hata: '+e.message+' (satır '+(e.lineno||'?')+')'));
+window.addEventListener('unhandledrejection', e => showErr('Promise: '+((e.reason&&e.reason.message)||e.reason)));
+
+/* ---------- Renderer / Sahne ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias:true, powerPreference:'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = false;
+renderer.xr.enabled = true;
+renderer.xr.setFramebufferScaleFactor(1.0);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xc8ced6, 60, 450);
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 2000);
+camera.rotation.order = 'YXZ';
+const dolly = new THREE.Group(); scene.add(dolly); dolly.add(camera);
+camera.position.set(0, EYE, 0);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x9aa1ab, 0.95));
+const dl = new THREE.DirectionalLight(0xffffff, 0.4); dl.position.set(0.4,1,0.3); scene.add(dl);
+
+/* Gökyüzü (açık gri) */
+const sky = new THREE.Mesh(new THREE.SphereGeometry(900,24,12), new THREE.ShaderMaterial({
+  side:THREE.BackSide, depthWrite:false, fog:false,
+  vertexShader:'varying vec3 vP;void main(){vP=normalize(position);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+  fragmentShader:'varying vec3 vP;void main(){float h=clamp(vP.y,0.,1.);vec3 hor=vec3(.784,.808,.839);vec3 top=vec3(.812,.831,.863);gl_FragColor=vec4(mix(hor,top,smoothstep(0.,.6,h)),1.);}'
+}));
+sky.renderOrder = -10; scene.add(sky);
+
+/* Zemin: sade gri + ince ızgara */
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(900,900), new THREE.MeshBasicMaterial({color:0x9aa1ab}));
+ground.rotation.x = -Math.PI/2; scene.add(ground);
+const grid = new THREE.GridHelper(900, 180, 0x8f96a0, 0x8f96a0); grid.position.y = 0.02; scene.add(grid);
+
+/* ---------- Şehir (48 gökdelen, gri) ---------- */
+let seed = 7; const rnd = () => (seed = (seed*16807) % 2147483647) / 2147483647;
+function makeWinTex(body, w1, w2){
+  const c = document.createElement('canvas'); c.width=64; c.height=128;
+  const g = c.getContext('2d'); g.fillStyle=body; g.fillRect(0,0,64,128);
+  for(let y=0;y<16;y++) for(let x=0;x<8;x++) if(rnd()<.5){ g.fillStyle = rnd()<.7 ? w1 : w2; g.fillRect(x*8+1,y*8+2,5,4); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.NearestFilter; return t;
+}
+const winTexes = [ makeWinTex('#2e333b','#454b54','#524f49'), makeWinTex('#363c46','#4c525c','#5a5650') ];
+const buildings = [];
+for(let i=-4;i<=3;i++) for(let j=-3;j<=2;j++){
+  const w = 14 + rnd()*8, h = 30 + rnd()*110;
+  const cx = (i+.5)*45 + (rnd()-.5)*8, cz = (j+.5)*45 + (rnd()-.5)*8;
+  const t = winTexes[(i+j+8)%2].clone(); t.repeat.set(Math.max(1,Math.round(w/8)), Math.max(1,Math.round(h/16))); t.needsUpdate = true;
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,w), new THREE.MeshLambertMaterial({ map:t }));
+  m.position.set(cx,h/2,cz); scene.add(m);
+  buildings.push({ minx:cx-w/2, maxx:cx+w/2, minz:cz-w/2, maxz:cz+w/2, top:h });
+}
+
+/* ---------- Durum ---------- */
+const pos = new THREE.Vector3(0,0,0), vel = new THREE.Vector3();
+let grounded = true, boostCD = 0, slingCD = 0, refType = 'local-floor', yaw = 0, pitch = 0, slingReq = false;
+let chargeOn = false, chargeT = 0, chargeSrc = -1, chargeTick = 0, chargePulse = 0;
+const UP = new THREE.Vector3(0,1,0);
+const look = new THREE.Vector3(0,0,-1);
+const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), q1 = new THREE.Quaternion();
+const isVR = () => renderer.xr.isPresenting;
+
+/* ---------- Ses (ilk etkileşimde başlar) ---------- */
+let AC = null, noiseBuf = null, windG = null, windF = null;
+function initAudio(){
+  try{
+    if(AC){ if(AC.state==='suspended') AC.resume(); return; }
+    AC = new (window.AudioContext||window.webkitAudioContext)();
+    noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0); for(let i=0;i<d.length;i++) d[i] = Math.random()*2-1;
+    const src = AC.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    windF = AC.createBiquadFilter(); windF.type='lowpass'; windF.frequency.value = 300;
+    windG = AC.createGain(); windG.gain.value = 0;
+    src.connect(windF); windF.connect(windG); windG.connect(AC.destination); src.start();
+  }catch(e){ showErr('Ses başlatılamadı: '+e.message); AC = null; }
+}
+function thwip(){
+  if(!AC) return;
+  try{
+    const s = AC.createBufferSource(); s.buffer = noiseBuf;
+    const f = AC.createBiquadFilter(); f.type='bandpass'; f.Q.value = 2;
+    f.frequency.setValueAtTime(600, AC.currentTime); f.frequency.exponentialRampToValueAtTime(3200, AC.currentTime+.12);
+    const g = AC.createGain(); g.gain.setValueAtTime(.35, AC.currentTime); g.gain.exponentialRampToValueAtTime(.001, AC.currentTime+.16);
+    s.connect(f); f.connect(g); g.connect(AC.destination); s.start(); s.stop(AC.currentTime+.2);
+  }catch(e){}
+}
+function thud(str){
+  if(!AC) return;
+  try{
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.frequency.setValueAtTime(110, AC.currentTime); o.frequency.exponentialRampToValueAtTime(40, AC.currentTime+.2);
+    g.gain.setValueAtTime(Math.min(.5,str*.05), AC.currentTime); g.gain.exponentialRampToValueAtTime(.001, AC.currentTime+.25);
+    o.connect(g); g.connect(AC.destination); o.start(); o.stop(AC.currentTime+.3);
+  }catch(e){}
+}
+
+/* ---------- Kontrolcüler ---------- */
+const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,-1)]);
+const ctrls = [0,1].map(i => {
+  const c = renderer.xr.getController(i);
+  c.userData = { input:null, pg:false, pa:false, hand:'none', lp:new THREE.Vector3(), sv:new THREE.Vector3(), init:false };
+  c.addEventListener('connected', e => { c.userData.input = e.data; c.userData.hand = e.data.handedness; c.userData.init = false; });
+  c.addEventListener('disconnected', () => { c.userData.input = null; });
+  c.addEventListener('selectstart', initAudio); c.addEventListener('squeezestart', initAudio);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(.04,.04,.12), new THREE.MeshBasicMaterial({color:0x3a4252})); body.position.z = .03; c.add(body);
+  const line = new THREE.Line(lineGeo, new THREE.LineBasicMaterial({color:0xcc3b3b, transparent:true, opacity:.7}));
+  line.scale.z = 6; c.add(line); c.userData.line = line;
+  dolly.add(c); return c;
+});
+const reticles = [0,1,2].map(() => {
+  const r = new THREE.Mesh(new THREE.SphereGeometry(1,10,8), new THREE.MeshBasicMaterial({color:0x2fe07a, fog:false, depthTest:false, transparent:true, opacity:.9}));
+  r.renderOrder = 50; r.visible = false; scene.add(r); return r;
+});
+function haptic(i, s=.5, ms=40){
+  if(i == null || i < 0 || i > 1) return;
+  try{
+    const gp = ctrls[i].userData.input && ctrls[i].userData.input.gamepad; if(!gp) return;
+    const a = gp.hapticActuators && gp.hapticActuators[0];
+    if(a && a.pulse) a.pulse(s, ms);
+    else if(gp.vibrationActuator) gp.vibrationActuator.playEffect('dual-rumble', {duration:ms, strongMagnitude:s, weakMagnitude:s});
+  }catch(e){}
+}
+
+/* ---------- Nişan / Işın-AABB ---------- */
+// slot: 0 = sol el, 1 = sağ el (VR'da kontrolcü, masaüstünde kamera merkezi)
+function aimOf(slot, o, d){
+  if(isVR()){ const c = ctrls[slot]; c.getWorldPosition(o); c.getWorldQuaternion(q1); d.set(0,0,-1).applyQuaternion(q1); }
+  else { camera.getWorldPosition(o); camera.getWorldDirection(d); }
+}
+function handOf(slot, out){
+  if(isVR()) ctrls[slot].getWorldPosition(out);
+  else out.set(slot === 0 ? -.25 : .25, -.3, -.4).applyMatrix4(camera.matrixWorld);
+  return out;
+}
+const MAXR = 140;
+function rayCity(o, d){
+  let best = Infinity;
+  for(const b of buildings){
+    let t0 = 0, t1 = best, ok = true;
+    const mn = [b.minx,0,b.minz], mx = [b.maxx,b.top,b.maxz], oo = [o.x,o.y,o.z], dd = [d.x,d.y,d.z];
+    for(let a=0;a<3;a++){
+      if(Math.abs(dd[a]) < 1e-8){ if(oo[a] < mn[a] || oo[a] > mx[a]){ ok=false; break; } }
+      else { let ta = (mn[a]-oo[a])/dd[a], tb = (mx[a]-oo[a])/dd[a]; if(ta>tb){const x=ta;ta=tb;tb=x;} t0=Math.max(t0,ta); t1=Math.min(t1,tb); if(t0>t1){ok=false;break;} }
+    }
+    if(ok && t0 > .3 && t0 < best) best = t0;
+  }
+  return best <= MAXR ? best : -1;
+}
+
+/* ---------- Ağ tüpü (16 segment) – her ağ için ayrı örnek ---------- */
+const N = 16, R = 5;
+const ropeIdx = [];
+for(let i=0;i<N;i++) for(let j=0;j<R;j++){ const a=i*R+j, b=i*R+(j+1)%R, c=(i+1)*R+j, d=(i+1)*R+(j+1)%R; ropeIdx.push(a,b,c,b,d,c); }
+const ropeMat = new THREE.MeshBasicMaterial({color:ROPE_COLOR, side:THREE.DoubleSide, fog:false});
+const sideV = new THREE.Vector3(), up2 = new THREE.Vector3(), dirV = new THREE.Vector3(), tanV = new THREE.Vector3(), s1 = new THREE.Vector3(), uu = new THREE.Vector3();
+function createRope(){
+  const geo = new THREE.BufferGeometry(), arr = new Float32Array((N+1)*R*3);
+  geo.setAttribute('position', new THREE.BufferAttribute(arr,3).setUsage(THREE.DynamicDrawUsage)); geo.setIndex(ropeIdx);
+  const mesh = new THREE.Mesh(geo, ropeMat); mesh.frustumCulled = false; mesh.visible = false; scene.add(mesh);
+  const pts = Array.from({length:N+1}, () => new THREE.Vector3());
+  function update(hand, tip, wave, sag, t){
+    dirV.subVectors(tip, hand); const L = dirV.length();
+    if(L < 1e-3){ mesh.visible = false; return; }
+    dirV.divideScalar(L);
+    sideV.crossVectors(dirV, UP); if(sideV.lengthSq() < 1e-4) sideV.set(1,0,0); sideV.normalize();
+    up2.crossVectors(sideV, dirV);
+    for(let i=0;i<=N;i++){
+      const s = i/N, env = Math.sin(Math.PI*s), p = pts[i].lerpVectors(hand, tip, s);
+      p.addScaledVector(sideV, Math.sin(s*14 - t*35)*wave*env).addScaledVector(up2, Math.cos(s*11 - t*30)*wave*env);
+      p.y -= sag*env;
+    }
+    for(let i=0;i<=N;i++){
+      tanV.subVectors(pts[Math.min(i+1,N)], pts[Math.max(i-1,0)]).normalize();
+      s1.crossVectors(tanV, UP); if(s1.lengthSq() < 1e-4) s1.set(1,0,0); s1.normalize(); uu.crossVectors(tanV, s1);
+      for(let j=0;j<R;j++){
+        const a = j/R*Math.PI*2, k = (i*R+j)*3, c = Math.cos(a)*ROPE_RADIUS, s = Math.sin(a)*ROPE_RADIUS;
+        arr[k] = pts[i].x + s1.x*c + uu.x*s; arr[k+1] = pts[i].y + s1.y*c + uu.y*s; arr[k+2] = pts[i].z + s1.z*c + uu.z*s;
+      }
+    }
+    geo.attributes.position.needsUpdate = true; mesh.visible = true;
+  }
+  return { mesh, update };
+}
+const mkWeb = slot => ({ slot, state:'idle', anchor:new THREE.Vector3(), tip:new THREE.Vector3(), tipStart:new THREE.Vector3(),
+  missPt:new THREE.Vector3(), t:0, dur:.1, len:10, slack:false, pull:0, rope:createRope() });
+const webs = [mkWeb(0), mkWeb(1)];   // iki bağımsız ağ
+const webActive = w => w.state === 'attached' || w.state === 'shooting';
+const anyActive = () => webActive(webs[0]) || webActive(webs[1]);
+const anyAttached = () => webs[0].state === 'attached' || webs[1].state === 'attached';
+
+const fa = new THREE.Vector3(), fd = new THREE.Vector3();
+function fireWeb(slot){
+  const w = webs[slot];
+  aimOf(slot, fa, fd);
+  const t = rayCity(fa, fd);
+  w.t = 0; w.slack = false; w.pull = 0; handOf(slot, v3); w.tip.copy(v3);
+  if(t > 0){ w.anchor.copy(fa).addScaledVector(fd, t); w.state = 'shooting'; w.dur = Math.max(.06, t/160); }
+  else { w.missPt.copy(fa).addScaledVector(fd, 28); w.state = 'miss'; w.dur = .16; }
+  if(chargeOn) chargeOn = false;
+  thwip();
+}
+function releaseWeb(slot, noFling){
+  const w = webs[slot];
+  if(w.state === 'attached'){
+    if(!noFling && webs[1-slot].state !== 'attached' && vel.y > 1){ vel.y += 3; vel.x *= 1.06; vel.z *= 1.06; }
+    w.state = 'retract'; w.tipStart.copy(w.anchor); w.t = 0; w.dur = .15;
+  } else if(w.state === 'shooting'){
+    w.state = 'retract'; w.tipStart.copy(w.tip); w.t = 0; w.dur = .12;
+  }
+}
+const ap = new THREE.Vector3();
+function attachPop(w){   // yerdeyken tutunma: ölü sallanmayı önlemek için hafif kaldırma
+  if(!grounded) return;
+  ap.subVectors(w.anchor, pos); ap.y = 0; if(ap.lengthSq() > 1e-3) ap.normalize(); else ap.set(0,0,0);
+  vel.y = Math.max(vel.y, 5); vel.x += ap.x*2.5; vel.z += ap.z*2.5; grounded = false;
+}
+const hw = new THREE.Vector3(), bd = new THREE.Vector3();
+function updateWeb(w, dt, time){
+  if(w.state === 'idle'){ w.rope.mesh.visible = false; return; }
+  handOf(w.slot, hw);
+  w.t += dt; const p = Math.min(1, w.t/w.dur);
+  let wave = 0, sag = 0;
+  if(w.state === 'shooting'){
+    w.tip.lerpVectors(hw, w.anchor, p); wave = .35*(1-p);
+    if(p >= 1){
+      w.state = 'attached'; bd.copy(pos); bd.y += H; w.len = Math.max(4, bd.distanceTo(w.anchor)); w.slack = false;
+      haptic(w.slot, .5, 45); attachPop(w);
+    }
+  } else if(w.state === 'attached'){
+    w.tip.copy(w.anchor);
+    bd.copy(pos); bd.y += H; const dist = bd.distanceTo(w.anchor);
+    sag = w.slack ? Math.min(3, (w.len - dist)*.6) : 0; wave = w.slack ? .05 : .01;
+  } else if(w.state === 'miss'){
+    w.tip.lerpVectors(hw, w.missPt, p); wave = .3;
+    if(p >= 1){ w.state = 'retract'; w.tipStart.copy(w.tip); w.t = 0; w.dur = .15; }
+  } else if(w.state === 'retract'){
+    w.tip.lerpVectors(w.tipStart, hw, p); wave = .3*(1-p);
+    if(p >= 1){ w.state = 'idle'; w.rope.mesh.visible = false; return; }
+  }
+  w.rope.update(hw, w.tip, wave, sag, time);
+}
+
+/* ---------- Bakış yönü ---------- */
+function getLook(out){
+  try{
+    const c = isVR() ? renderer.xr.getCamera() : camera;
+    c.getWorldDirection(out);
+    if(!isFinite(out.x+out.y+out.z) || out.lengthSq() < .5) camera.getWorldDirection(out);
+  }catch(e){ camera.getWorldDirection(out); }
+  return out;
+}
+
+/* ---------- Zıplama: şarj / dash / boost ---------- */
+const dv = new THREE.Vector3(), da = new THREE.Vector3();
+function jumpPress(src){
+  initAudio();
+  if(grounded){
+    if(anyActive()){                       // yerde + ağ: kaldırma + kısa dash
+      getLook(dv); dv.y = 0; if(dv.lengthSq() < 1e-4) dv.set(0,0,-1); dv.normalize();
+      const w = webs[0].state !== 'idle' && webActive(webs[0]) ? webs[0] : webs[1];
+      da.subVectors(w.anchor, pos); da.y = 0;
+      if(da.lengthSq() > 1e-3){ da.normalize(); dv.multiplyScalar(.5).addScaledVector(da,.5).normalize(); }
+      vel.y = Math.max(vel.y, 6.5); vel.x += dv.x*8; vel.z += dv.z*8; grounded = false;
+      haptic(src, .5, 50); thwip();
+    } else { chargeOn = true; chargeT = 0; chargeSrc = src; chargeTick = 0; chargePulse = 0; }
+  } else if(anyAttached() && boostCD <= 0){  // havada + ağ: boost
+    getLook(dv); dv.y += .3; dv.normalize(); vel.addScaledVector(dv, 9); boostCD = .9; haptic(src, .6, 50);
+  }
+}
+function jumpRelease(src){
+  if(!chargeOn || chargeSrc !== src) return;
+  chargeOn = false;
+  if(!grounded) return;
+  let v;
+  if(chargeT < .2) v = JUMP_NORMAL;
+  else if(chargeT < CHARGE_T0) v = JUMP_NORMAL + (JUMP_CHARGED_MIN - JUMP_NORMAL)*((chargeT-.2)/(CHARGE_T0-.2));
+  else v = JUMP_CHARGED_MIN + (JUMP_CHARGED_MAX - JUMP_CHARGED_MIN)*Math.min(1,(chargeT-CHARGE_T0)/(CHARGE_T1-CHARGE_T0));
+  vel.y = v; grounded = false;
+  if(v > JUMP_NORMAL + 1){ haptic(src, .7, 60); thwip(); }
+}
+
+/* ---------- Geri çekme ivmesi + sapan ---------- */
+const bodyP = new THREE.Vector3(), toA = new THREE.Vector3(), pd = new THREE.Vector3(), tv = new THREE.Vector3();
+function applyPullAndSling(dt){
+  bodyP.copy(pos); bodyP.y += H;
+  const a0 = webs[0], a1 = webs[1];
+  // Sapan: iki ağ bağlı + iki elin güçlü geri çekilmesi (masaüstünde Q/F)
+  if(slingCD <= 0 && a0.state === 'attached' && a1.state === 'attached'){
+    const avg = (a0.pull + a1.pull)/2;
+    const vrTrig = isVR() && a0.pull > 1.2 && a1.pull > 1.2 && avg > SLING_THR;
+    if(vrTrig || slingReq){
+      tv.addVectors(a0.anchor, a1.anchor).multiplyScalar(.5).sub(bodyP).normalize();   // iki tutunma noktasının ortasına doğru
+      getLook(dv);
+      pd.copy(tv).multiplyScalar(.5).addScaledVector(dv,.5); pd.y += .35; pd.normalize();
+      const spd = vrTrig ? Math.min(36, Math.max(22, 20 + avg*4)) : 28;
+      vel.addScaledVector(pd, spd);
+      releaseWeb(0, true); releaseWeb(1, true); slingCD = 1.2; slingReq = false;
+      haptic(0, .9, 80); haptic(1, .9, 80); thwip(); thud(10);
+      return;
+    }
+  }
+  slingReq = false;
+  // Tek/çift ağ geri çekme ivmesi
+  for(const w of webs){
+    if(w.state !== 'attached' || w.pull <= PULL_THR) continue;
+    toA.subVectors(w.anchor, bodyP); const dist = toA.length(); if(dist < 1e-3) continue; toA.divideScalar(dist);
+    if(vel.length() > 3){ tv.copy(vel).normalize(); pd.copy(toA).multiplyScalar(.6).addScaledVector(tv,.4).normalize(); } else pd.copy(toA);
+    const acc = Math.min(PULL_ACC_MAX, 6 + (w.pull-PULL_THR)*10);
+    if(vel.dot(pd) < 45) vel.addScaledVector(pd, acc*dt);
+    w.len = Math.max(5, Math.min(w.len, dist));      // ip gevşemesin, çekilen kadar kısalsın
+    haptic(w.slot, .15, 15);
+  }
+}
+
+/* ---------- Fizik ---------- */
+const hv = new THREE.Vector3(), rv = new THREE.Vector3(), steer = new THREE.Vector3(), dd2 = new THREE.Vector3();
+function physics(dt, mv){
+  const prevY = pos.y;
+  boostCD = Math.max(0, boostCD - dt); slingCD = Math.max(0, slingCD - dt);
+  vel.y -= G*dt;
+  const taut = (webs[0].state === 'attached' && !webs[0].slack) || (webs[1].state === 'attached' && !webs[1].slack);
+  const attached = anyAttached();
+
+  applyPullAndSling(dt);
+
+  if(!grounded){          // bakış yönüne süzülme
+    steer.copy(look); steer.y *= .35;
+    if(steer.lengthSq() > 1e-4){
+      steer.normalize();
+      if(vel.dot(steer) < 42) vel.addScaledVector(steer, (attached ? 9 : 5)*dt);
+    }
+    vel.multiplyScalar(1 - .03*dt);
+  } else if(!taut){       // yerde yürüme
+    hv.set(look.x,0,look.z); if(hv.lengthSq() < 1e-4) hv.set(0,0,-1); hv.normalize();
+    rv.set(-hv.z,0,hv.x);
+    const dx = (hv.x*mv.z + rv.x*mv.x)*4.5, dz = (hv.z*mv.z + rv.z*mv.x)*4.5;
+    const k = 1 - Math.exp(-((mv.x||mv.z) ? 9 : 5)*dt);
+    vel.x += (dx - vel.x)*k; vel.z += (dz - vel.z)*k;
+  }
+  if(vel.length() > 70) vel.setLength(70);
+
+  pos.addScaledVector(vel, dt);
+
+  // Sarkaç kısıtları (her bağlı ağ için; hedefe doğrudan çekme yok)
+  for(let it=0; it<2; it++) for(const w of webs){
+    if(w.state !== 'attached') continue;
+    bodyP.copy(pos); bodyP.y += H; dd2.subVectors(bodyP, w.anchor);
+    const dist = dd2.length();
+    if(dist > w.len){
+      dd2.divideScalar(dist);
+      pos.copy(w.anchor).addScaledVector(dd2, w.len); pos.y -= H;
+      const vr = vel.dot(dd2); if(vr > 0) vel.addScaledVector(dd2, -vr);
+      w.slack = false;
+    } else if(it === 0){
+      w.slack = true;
+      w.len = Math.max(5, w.len - 2*dt);   // gevşekken çok hafif reel-in
+    }
+  }
+
+  // Çarpışmalar
+  const wasGrounded = grounded, impact = vel.y;
+  grounded = false;
+  const r = .35;
+  for(const b of buildings){
+    if(pos.x > b.minx-r && pos.x < b.maxx+r && pos.z > b.minz-r && pos.z < b.maxz+r && pos.y < b.top && pos.y+1.8 > 0){
+      if(prevY >= b.top-.3 || pos.y > b.top-.7){
+        pos.y = b.top; if(vel.y < 0) vel.y = 0; grounded = true;
+      } else {
+        const dl_ = pos.x-(b.minx-r), dr_ = (b.maxx+r)-pos.x, df = pos.z-(b.minz-r), db = (b.maxz+r)-pos.z;
+        const m = Math.min(dl_,dr_,df,db);
+        if(m === dl_){ pos.x = b.minx-r; if(vel.x>0) vel.x = 0; }
+        else if(m === dr_){ pos.x = b.maxx+r; if(vel.x<0) vel.x = 0; }
+        else if(m === df){ pos.z = b.minz-r; if(vel.z>0) vel.z = 0; }
+        else { pos.z = b.maxz+r; if(vel.z<0) vel.z = 0; }
+      }
+    }
+  }
+  if(pos.y <= 0){ pos.y = 0; if(vel.y < 0) vel.y = 0; grounded = true; }
+  if(grounded && !wasGrounded && impact < -6) thud(-impact);
+  if(Math.abs(pos.x) > 420 || Math.abs(pos.z) > 420){ pos.set(0,0,0); vel.set(0,0,0); webs.forEach(w => w.state = 'idle'); }
+}
+
+/* ---------- Masaüstü girdisi ---------- */
+const keys = {};
+let locked = false;
+addEventListener('keydown', e => {
+  if(e.repeat) return; keys[e.code] = true;
+  if(e.code === 'Space'){ jumpPress(2); e.preventDefault(); }
+  if(e.code === 'KeyQ' || e.code === 'KeyF') slingReq = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; if(e.code === 'Space') jumpRelease(2); });
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+renderer.domElement.addEventListener('mousedown', e => {
+  initAudio();
+  if(isVR()) return;
+  if(!locked){ renderer.domElement.requestPointerLock && renderer.domElement.requestPointerLock(); return; }
+  if(e.button === 0) fireWeb(0); else if(e.button === 2) fireWeb(1);
+});
+addEventListener('mouseup', e => { if(isVR()) return; if(e.button === 0) releaseWeb(0); else if(e.button === 2) releaseWeb(1); });
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === renderer.domElement;
+  document.getElementById('xh').style.display = (locked && !isVR()) ? 'block' : 'none';
+});
+addEventListener('mousemove', e => {
+  if(!locked || isVR()) return;
+  yaw -= e.movementX*.0022; pitch = Math.max(-1.5, Math.min(1.5, pitch - e.movementY*.0022));
+});
+addEventListener('resize', () => { camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+/* ---------- HUD (ekran + VR içi) ---------- */
+const hudEl = document.getElementById('hud');
+const hc = document.createElement('canvas'); hc.width = 256; hc.height = 128;
+const hg = hc.getContext('2d'), hTex = new THREE.CanvasTexture(hc); hTex.colorSpace = THREE.SRGBColorSpace;
+const hudMesh = new THREE.Mesh(new THREE.PlaneGeometry(.24,.12), new THREE.MeshBasicMaterial({map:hTex, transparent:true, depthTest:false, fog:false}));
+hudMesh.position.set(0,-.24,-.7); hudMesh.renderOrder = 999; hudMesh.visible = false; camera.add(hudMesh);
+let fpsAcc = 0, fpsN = 0, fps = 0, hudT = 0;
+function statusText(){
+  const n = (webs[0].state === 'attached') + (webs[1].state === 'attached');
+  if(n){ const taut = webs.some(w => w.state === 'attached' && !w.slack); return 'AĞ x'+n+(taut ? ' gergin' : ' gevşek'); }
+  return grounded ? 'YERDE' : 'HAVADA';
+}
+function updateHud(dt){
+  fpsAcc += dt; fpsN++;
+  if(fpsAcc >= .5){ fps = Math.round(fpsN/fpsAcc); fpsAcc = 0; fpsN = 0; }
+  hudT += dt; if(hudT < .1) return; hudT = 0;
+  const kmh = Math.round(vel.length()*3.6), st = statusText();
+  const cf = chargeOn ? Math.min(1, chargeT/CHARGE_T1) : 0;
+  const bars = '▮'.repeat(Math.round(cf*8)) + '▯'.repeat(8-Math.round(cf*8));
+  hudEl.textContent = `FPS  ${fps}\nHIZ  ${kmh} km/sa\n${st}` + (chargeOn ? `\nŞARJ ${bars}` : '');
+  if(isVR()){
+    hg.clearRect(0,0,256,128); hg.fillStyle = 'rgba(25,29,36,.75)'; hg.fillRect(0,0,256,128);
+    hg.fillStyle = '#fff'; hg.font = 'bold 34px monospace';
+    hg.fillText(kmh+' km/sa', 12, 40); hg.fillText(fps+' FPS', 12, 80);
+    hg.font = '20px monospace'; hg.fillText(st, 12, 108);
+    if(chargeOn){ hg.fillStyle = '#555b64'; hg.fillRect(150,92,96,16); hg.fillStyle = cf >= 1 ? '#2fe07a' : '#e6c34a'; hg.fillRect(150,92,96*cf,16); }
+    hTex.needsUpdate = true;
+  }
+}
+
+/* ---------- Ana döngü ---------- */
+const clock = new THREE.Clock(), mv = { x:0, z:0 };
+function setDolly(){ dolly.position.set(pos.x, pos.y + (isVR() && refType === 'local' ? EYE : 0), pos.z); dolly.updateMatrixWorld(true); }
+
+renderer.setAnimationLoop(() => {
+  try{
+    const dt = Math.min(clock.getDelta(), .033), time = clock.elapsedTime;
+    if(!isVR()){ camera.rotation.set(pitch, yaw, 0); }
+    setDolly();
+    getLook(look);
+    mv.x = 0; mv.z = 0;
+
+    if(isVR()){
+      for(let i=0;i<2;i++){
+        const c = ctrls[i], u = c.userData, gp = u.input && u.input.gamepad, w = webs[i];
+        w.pull = 0;
+        if(!gp) continue;
+        const grip = !!(gp.buttons[1] && gp.buttons[1].pressed), a = !!(gp.buttons[4] && gp.buttons[4].pressed);
+        if(grip && !u.pg){ initAudio(); fireWeb(i); }
+        if(!grip && u.pg) releaseWeb(i);
+        if(a && !u.pa) jumpPress(i);
+        if(!a && u.pa) jumpRelease(i);
+        u.pg = grip; u.pa = a;
+        // kontrolcü hızı (oda uzayında, dolly hareketinden bağımsız)
+        if(u.init && dt > 1e-4){ v1.copy(c.position).sub(u.lp).divideScalar(dt); u.sv.lerp(v1, .5); }
+        u.lp.copy(c.position); u.init = true;
+        if(w.state === 'attached' && grip){
+          handOf(i, v2); v3.subVectors(w.anchor, v2).normalize();
+          w.pull = Math.max(0, -u.sv.dot(v3));   // ağdan uzaklaşan (geri çekme) bileşeni
+        }
+        if(u.hand === 'left'){
+          const ax = gp.axes[2] !== undefined ? gp.axes[2] : (gp.axes[0]||0), ay = gp.axes[3] !== undefined ? gp.axes[3] : (gp.axes[1]||0);
+          mv.x = Math.abs(ax) > .15 ? ax : 0; mv.z = Math.abs(ay) > .15 ? -ay : 0;
+        }
+      }
+    } else {
+      mv.x = (keys.KeyD?1:0) - (keys.KeyA?1:0); mv.z = (keys.KeyW?1:0) - (keys.KeyS?1:0);
+      const pulling = keys.KeyE || keys.ShiftLeft || keys.ShiftRight;
+      for(const w of webs) w.pull = (pulling && w.state === 'attached') ? 3.2 : 0;
+    }
+
+    // Şarj güncelle + geri bildirim (akışı bozmaz)
+    if(chargeOn){
+      if(!grounded || anyActive()) chargeOn = false;
+      else {
+        chargeT += dt; chargeTick += dt;
+        const f = Math.min(1, chargeT/CHARGE_T1);
+        if(chargeTick > .12){ chargeTick = 0; haptic(chargeSrc, .06 + f*.35, 18); }
+        if(chargeT >= CHARGE_T1 && chargePulse < 2){ chargePulse = 2; haptic(chargeSrc, .8, 70); }
+        else if(chargeT >= CHARGE_T0 && chargePulse < 1){ chargePulse = 1; haptic(chargeSrc, .5, 50); }
+      }
+    }
+
+    physics(dt, mv);
+    setDolly();
+    for(const w of webs) updateWeb(w, dt, time);
+
+    // Nişan çizgileri + yeşil hedef noktası
+    for(let s=0;s<3;s++){
+      const active = s < 2 ? (isVR() && ctrls[s].userData.input) : !isVR();
+      if(!active){ reticles[s].visible = false; if(s<2) ctrls[s].userData.line.visible = false; continue; }
+      aimOf(s < 2 ? s : 0, v1, v2); const t = rayCity(v1, v2);
+      if(t > 0){ reticles[s].visible = true; reticles[s].position.copy(v1).addScaledVector(v2, t); reticles[s].scale.setScalar(Math.max(.15, t*.02)); }
+      else reticles[s].visible = false;
+      if(s < 2){ const ln = ctrls[s].userData.line; ln.visible = true; ln.material.color.set(t>0 ? 0x2fe07a : 0xcc3b3b); }
+    }
+
+    sky.position.copy(dolly.position);
+    const gx = Math.round(pos.x/5)*5, gz = Math.round(pos.z/5)*5;
+    ground.position.set(gx, 0, gz); grid.position.set(gx, .02, gz);
+    if(AC && windG){ const sp = vel.length(); windG.gain.setTargetAtTime(Math.min(.35, sp/60*.35), AC.currentTime, .1); windF.frequency.setTargetAtTime(300+sp*22, AC.currentTime, .1); }
+
+    hudMesh.visible = isVR();
+    updateHud(dt);
+    renderer.render(scene, camera);
+  }catch(e){ showErr('Döngü hatası: '+e.message); }
+});
+
+/* ---------- WebXR başlatma (sade seçenekler + fallback) ---------- */
+const ui = document.getElementById('ui'), msg = document.getElementById('msg'), vrBtn = document.getElementById('vrBtn');
+document.getElementById('deskBtn').onclick = () => { ui.style.display = 'none'; initAudio(); renderer.domElement.requestPointerLock && renderer.domElement.requestPointerLock(); };
+
+if(!window.isSecureContext) msg.textContent = '⚠ Güvenli bağlam (HTTPS) değil: WebXR çalışmaz. GitHub Pages / HTTPS kullanın.';
+else if(!navigator.xr) msg.textContent = 'Bu tarayıcıda WebXR yok. Masaüstü test modunu kullanabilirsiniz.';
+else navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+  msg.textContent = ok ? 'Quest Link / Air Link ile PCVR hazır.' : 'immersive-vr desteklenmiyor (headset bağlı mı?). Masaüstü test mümkün.';
+  vrBtn.disabled = !ok;
+}).catch(e => showErr('isSessionSupported: '+e.message));
+
+function onSessionEnd(){
+  ui.style.display = 'flex'; camera.position.set(0,EYE,0); camera.rotation.set(pitch,yaw,0); setDolly();
+  webs.forEach(w => { w.state = 'idle'; w.rope.mesh.visible = false; }); chargeOn = false;
+  ctrls.forEach(c => { c.userData.pg = false; c.userData.pa = false; c.userData.init = false; });
+}
+vrBtn.onclick = async () => {
+  // Önce local-floor (optional), olmazsa sade 'local' + göz yüksekliği ofseti. requiredFeatures kullanılmaz.
+  const attempts = [ ['local-floor', { optionalFeatures:['local-floor'] }], ['local', {}] ];
+  for(const [type, init] of attempts){
+    let session = null;
+    try{
+      renderer.xr.setReferenceSpaceType(type);
+      session = await navigator.xr.requestSession('immersive-vr', init);
+      session.addEventListener('end', onSessionEnd);
+      await renderer.xr.setSession(session);
+      refType = type; ui.style.display = 'none';
+      return;
+    }catch(e){
+      showErr('Oturum denemesi ('+type+') başarısız: '+e.message);
+      try{ if(session) await session.end(); }catch(_){}
+    }
+  }
+  showErr('VR oturumu açılamadı. Quest Link bağlantısını ve tarayıcıyı kontrol edin.');
+};
+</script>
+</body>
+</html>
