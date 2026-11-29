@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VR Ağ Sallanma</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0820}
+canvas{display:block}
+#msg{position:fixed;left:12px;top:12px;max-width:340px;z-index:10;padding:8px 12px;border-radius:8px;
+background:#000a;color:#fff;font:14px/1.45 system-ui,sans-serif;pointer-events:none}
+#msg.err{background:#a00c}
+</style>
+<script type="importmap">
+{"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+<script>
+setTimeout(function () {
+  if (!window.__ok) { var m = document.getElementById('msg'); m.className = 'err'; m.textContent = 'Three.js yüklenemedi (CDN erişimi / internet bağlantısını kontrol edin).'; }
+}, 8000);
+</script>
+</head>
+<body>
+<div id="msg"><b>VR Ağ Sallanma</b><br>Aşağıdaki "ENTER VR" düğmesine bas.<br>
+GRIP: ağ at/bırak · A/X: zıpla/boost · Sol çubuk: yürü · Bakış yönüne süzül</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+window.__ok = true;
+
+/* ---------- hata gösterimi ---------- */
+const msgEl = document.getElementById('msg');
+let hudError = '';
+function fail(t) { console.error(t); msgEl.className = 'err'; msgEl.textContent = 'Hata: ' + t; hudError = String(t).slice(0, 28); }
+window.addEventListener('error', (e) => fail(e.message || 'bilinmeyen hata'));
+window.addEventListener('unhandledrejection', (e) => fail((e.reason && e.reason.message) || e.reason));
+
+const HANDS = 2, RANGE = 100, GRAV = 19, BODY_H = 1.2, MAXV = 55, BOUND = 190;
+
+/* ---------- Web Audio (yalnızca ilk grip / A-X basışında başlar) ---------- */
+const SFX = {
+  ctx: null, noise: null, wind: null, lastW: 0,
+  init() {
+    try {
+      if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      const c = this.ctx = new AC(), len = c.sampleRate * 2, buf = c.createBuffer(1, len, c.sampleRate), d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noise = buf;
+      const s = c.createBufferSource(); s.buffer = buf; s.loop = true;
+      const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 400; bp.Q.value = 0.6;
+      const g = c.createGain(); g.gain.value = 0;
+      s.connect(bp); bp.connect(g); g.connect(c.destination); s.start();
+      this.wind = { bp, g };
+    } catch (e) { fail('Ses: ' + e.message); }
+  },
+  env(g, t, peak, dur) {
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + 0.012); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  },
+  burst(type, f0, f1, q, peak, dur) {
+    const c = this.ctx; if (!c) return; const t = c.currentTime;
+    const s = c.createBufferSource(); s.buffer = this.noise; s.playbackRate.value = 0.9 + Math.random() * 0.3;
+    const f = c.createBiquadFilter(); f.type = type; f.Q.value = q;
+    f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = c.createGain(); this.env(g, t, peak, dur);
+    s.connect(f); f.connect(g); g.connect(c.destination); s.start(t); s.stop(t + dur + 0.05);
+  },
+  tone(type, f0, f1, peak, dur) {
+    const c = this.ctx; if (!c) return; const t = c.currentTime;
+    const o = c.createOscillator(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = c.createGain(); this.env(g, t, peak, dur);
+    o.connect(g); g.connect(c.destination); o.start(t); o.stop(t + dur + 0.05);
+  },
+  thwip() { this.burst('bandpass', 3500, 600, 3, 0.5, 0.16); this.tone('triangle', 900, 260, 0.16, 0.11); },
+  stick() { this.tone('square', 260, 90, 0.12, 0.06); },
+  hop() { this.tone('sine', 220, 380, 0.15, 0.1); },
+  land(k) { this.tone('sine', 130, 40, 0.5 * k + 0.1, 0.22); this.burst('lowpass', 500, 80, 0.7, 0.4 * k + 0.05, 0.2); },
+  setWind(speed) {
+    if (!this.wind) return;
+    const now = performance.now(); if (now - this.lastW < 70) return; this.lastW = now;
+    const k = Math.min(1, Math.max(0, (speed - 4) / 40)), t = this.ctx.currentTime;
+    this.wind.g.gain.setTargetAtTime(Math.pow(k, 1.4) * 0.55, t, 0.08);
+    this.wind.bp.frequency.setTargetAtTime(300 + speed * 28, t, 0.08);
+  }
+};
+
+/* ---------- yardımcılar ---------- */
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+function canvasTex(w, h, draw, repeat) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h);
+  const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; tx.anisotropy = 1;
+  if (repeat) tx.wrapS = tx.wrapT = THREE.RepeatWrapping;
+  return tx;
+}
+
+/* ---------- renderer / sahne ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(1);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer, { optionalFeatures: ['local-floor'] }));
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x3a1f4d, 60, 420);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 900);
+const rig = new THREE.Group(); scene.add(rig);   // oyuncu: rig.position = ayak noktası
+camera.position.set(0, 1.6, 0); rig.add(camera);
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+// gökyüzü (equirect canvas: gün batımı + güneş + yıldızlar)
+scene.background = (() => {
+  const t = canvasTex(1024, 512, (x, w, h) => {
+    const g = x.createLinearGradient(0, 0, 0, h);
+    g.addColorStop(0, '#050314'); g.addColorStop(0.3, '#1a0f3c'); g.addColorStop(0.44, '#7a2d78');
+    g.addColorStop(0.485, '#ff7a45'); g.addColorStop(0.5, '#ffb066'); g.addColorStop(0.52, '#5a2260'); g.addColorStop(1, '#120a24');
+    x.fillStyle = g; x.fillRect(0, 0, w, h);
+    const r = rng(5); x.fillStyle = '#fff';
+    for (let i = 0; i < 160; i++) { x.globalAlpha = 0.3 + r() * 0.7; x.fillRect(r() * w, r() * h * 0.4, 2, 2); }
+    x.globalAlpha = 1;
+    const sg = x.createRadialGradient(w * 0.25, h * 0.45, 4, w * 0.25, h * 0.45, 46);
+    sg.addColorStop(0, '#fff2c0'); sg.addColorStop(0.5, '#ffd08a'); sg.addColorStop(1, 'rgba(255,160,90,0)');
+    x.fillStyle = sg; x.fillRect(w * 0.25 - 50, h * 0.45 - 50, 100, 100);
+  }, false);
+  t.mapping = THREE.EquirectangularReflectionMapping; return t;
+})();
+
+// zemin (koyu asfalt + ızgara)
+const gtex = canvasTex(256, 256, (x, w, h) => {
+  x.fillStyle = '#0c0c14'; x.fillRect(0, 0, w, h);
+  for (let i = 0; i < 600; i++) { x.fillStyle = 'rgba(255,255,255,' + Math.random() * 0.05 + ')'; x.fillRect(Math.random() * w, Math.random() * h, 2, 2); }
+  x.fillStyle = '#26357a'; x.fillRect(0, 0, w, 2); x.fillRect(0, 0, 2, h);
+  x.fillStyle = '#ffb347'; x.fillRect(126, 0, 4, 40); x.fillRect(126, 128, 4, 40);
+}, true);
+gtex.repeat.set(80, 80);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(800, 800), new THREE.MeshBasicMaterial({ map: gtex }));
+ground.rotation.x = -Math.PI / 2; scene.add(ground);
+
+// gökdelenler: 48 adet, pencere dokulu + neon şeritler (tek InstancedMesh)
+function windowTex(seed) {
+  const r = rng(seed);
+  return canvasTex(128, 192, (x) => {
+    x.fillStyle = '#10132b'; x.fillRect(0, 0, 128, 192);
+    const cols = ['#ffd27a', '#ffe9b0', '#7ee7ff', '#ff8fd8'];
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 8; j++) {
+      if (r() < 0.5) { x.fillStyle = cols[(r() * cols.length) | 0]; x.globalAlpha = 0.55 + r() * 0.45; } else { x.fillStyle = '#1a1f40'; x.globalAlpha = 1; }
+      x.fillRect(i * 32 + 6, j * 24 + 5, 20, 14);
+    }
+  }, true);
+}
+const sideMats = [11, 22, 33].map((s) => new THREE.MeshBasicMaterial({ map: windowTex(s) }));
+const topMat = new THREE.MeshBasicMaterial({ color: 0x14162e });
+const PITCH = 60, GN = 3, bl = [], rnd = rng(1337);
+for (let i = -GN; i <= GN; i++) for (let j = -GN; j <= GN; j++) {
+  if (i === 0 && j === 0) continue;
+  const w = 18 + rnd() * 14, d = 18 + rnd() * 14, h = 30 + Math.pow(rnd(), 1.6) * 140, sl = Math.max(0, PITCH - Math.max(w, d) - 24);
+  bl.push({ cx: i * PITCH + (rnd() - 0.5) * sl, cz: j * PITCH + (rnd() - 0.5) * sl, w, d, h, m: (rnd() * 3) | 0, c: (rnd() * 3) | 0, k: (rnd() * 4) | 0 });
+}
+const NB = bl.length, BOX = new Float32Array(NB * 5);   // minX,maxX,topY,minZ,maxZ
+const neon = [0x00e5ff, 0xff2bd6, 0xffb300], nc = new THREE.Color(), dummy = new THREE.Object3D();
+const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0xffffff }), NB * 2);
+inst.frustumCulled = false;
+bl.forEach((b, k) => {
+  const geo = new THREE.BoxGeometry(b.w, b.h, b.d), uv = geo.attributes.uv;
+  for (let q = 0; q < 24; q++) {
+    const f = (q / 4) | 0, u = uv.getX(q), v = uv.getY(q);
+    if (f < 2) uv.setXY(q, u * b.d / 8, v * b.h / 16); else if (f > 3) uv.setXY(q, u * b.w / 8, v * b.h / 16);
+  }
+  const sm = sideMats[b.m], mesh = new THREE.Mesh(geo, [sm, sm, topMat, topMat, sm, sm]);
+  mesh.position.set(b.cx, b.h / 2, b.cz); scene.add(mesh);
+  const o = k * 5; BOX[o] = b.cx - b.w / 2; BOX[o + 1] = b.cx + b.w / 2; BOX[o + 2] = b.h; BOX[o + 3] = b.cz - b.d / 2; BOX[o + 4] = b.cz + b.d / 2;
+  nc.setHex(neon[b.c]);
+  dummy.position.set(b.cx, b.h - 0.3, b.cz); dummy.scale.set(b.w + 0.7, 0.6, b.d + 0.7); dummy.updateMatrix();
+  inst.setMatrixAt(k * 2, dummy.matrix); inst.setColorAt(k * 2, nc);
+  const sx = (b.k & 1) ? 1 : -1, sz = (b.k & 2) ? 1 : -1;
+  dummy.position.set(b.cx + sx * (b.w / 2 + 0.1), b.h * 0.45, b.cz + sz * (b.d / 2 + 0.1)); dummy.scale.set(0.4, b.h * 0.9, 0.4); dummy.updateMatrix();
+  inst.setMatrixAt(k * 2 + 1, dummy.matrix); inst.setColorAt(k * 2 + 1, nc);
+});
+inst.instanceMatrix.needsUpdate = true; inst.instanceColor.needsUpdate = true; scene.add(inst);
+
+// başlangıç talimat paneli
+{
+  const tx = canvasTex(512, 256, (x, w, h) => {
+    x.fillStyle = 'rgba(10,8,30,0.75)'; x.fillRect(0, 0, w, h); x.strokeStyle = '#00e5ff'; x.lineWidth = 4; x.strokeRect(4, 4, w - 8, h - 8);
+    x.fillStyle = '#fff'; x.font = 'bold 30px sans-serif'; x.textAlign = 'center';
+    x.fillText('GRIP: AĞ AT / BIRAK', 256, 62); x.fillText('A / X: ZIPLA - BOOST', 256, 112); x.fillText('SOL ÇUBUK: YÜRÜ', 256, 162);
+    x.fillStyle = '#ffb347'; x.fillText('BAKTIĞIN YÖNE SÜZÜL', 256, 212);
+  }, false);
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(3, 1.5), new THREE.MeshBasicMaterial({ map: tx, transparent: true, fog: false }));
+  p.position.set(0, 2.2, -4); scene.add(p);
+}
+
+/* ---------- ağ (16 segmentli tüp) ---------- */
+const NSEG = 16, NP = NSEG + 1, RAD = 6, TR = 0.02;
+const COS = [], SIN = [];
+for (let i = 0; i < RAD; i++) { COS.push(Math.cos(i / RAD * Math.PI * 2) * TR); SIN.push(Math.sin(i / RAD * Math.PI * 2) * TR); }
+const _a = new THREE.Vector3(), _d = new THREE.Vector3(), _s = new THREE.Vector3(), _u = new THREE.Vector3(), _t = new THREE.Vector3(), _s2 = new THREE.Vector3(), _u2 = new THREE.Vector3();
+
+class Web {
+  constructor() {
+    this.state = 0; this.t = 0; this.rel = 0; this.len = 10; this.slack = 0; this.arrived = false; this.justArrived = false;   // state: 0 yok, 1 bağlı, 3 geri toplanıyor, 4 ıska
+    this.anchor = new THREE.Vector3(); this.end = new THREE.Vector3();
+    this.pts = []; for (let i = 0; i < NP; i++) this.pts.push(new THREE.Vector3());
+    const idx = [];
+    for (let s = 0; s < NSEG; s++) for (let a = 0; a < RAD; a++) {
+      const a2 = (a + 1) % RAD, i0 = s * RAD + a, i1 = s * RAD + a2, i2 = (s + 1) * RAD + a, i3 = (s + 1) * RAD + a2;
+      idx.push(i0, i2, i1, i1, i2, i3);
+    }
+    this.pos = new Float32Array(NP * RAD * 3);
+    this.geo = new THREE.BufferGeometry();
+    const at = new THREE.BufferAttribute(this.pos, 3); at.setUsage(THREE.DynamicDrawUsage);
+    this.geo.setAttribute('position', at); this.geo.setIndex(idx);
+    this.mat = new THREE.MeshBasicMaterial({ color: 0xeaf6ff, side: THREE.DoubleSide, fog: false });
+    this.mesh = new THREE.Mesh(this.geo, this.mat); this.mesh.frustumCulled = false; this.mesh.visible = false; scene.add(this.mesh);
+  }
+  fire(anchor, len, hit) { this.state = hit ? 1 : 4; this.t = 0; this.len = len; this.slack = 0; this.arrived = false; this.justArrived = false; this.anchor.copy(anchor); }
+  release() { if (this.state === 1 || this.state === 4) { this.state = 3; this.rel = 0; } }
+  update(dt, start) {
+    if (!this.state) return;
+    const t = (this.t += dt), A = _a.copy(start), B = this.end; let amp = 0, sag = 0;
+    if (this.state === 1 || this.state === 4) {
+      const ext = Math.min(1, t / 0.09);                          // sinüs dalgasıyla anlık uzama
+      B.lerpVectors(A, this.anchor, ext); amp = 0.7 * (1 - ext) + 0.45 * Math.exp(-t * 6);
+      if (this.state === 1 && ext >= 1) {
+        if (!this.arrived) this.arrived = this.justArrived = true;
+        sag = Math.min(14, Math.sqrt(0.375 * A.distanceTo(this.anchor) * this.slack));   // gevşekken sarkma
+      } else if (this.state === 4 && t > 0.3) { this.state = 3; this.rel = 0; }
+    }
+    if (this.state === 3) {
+      this.rel += dt / 0.12; const fr = Math.min(1, this.rel);
+      B.copy(this.anchor); A.lerp(this.anchor, fr); amp = 0.3 * (1 - fr); sag = A.distanceTo(B) * 0.3 * fr;
+      if (fr >= 1) { this.state = 0; this.mesh.visible = false; return; }
+    }
+    _d.subVectors(B, A); const L = _d.length();
+    if (L < 0.05) { this.mesh.visible = false; return; }
+    this.mesh.visible = true; _d.divideScalar(L);
+    _s.set(-_d.z, 0, _d.x); if (_s.lengthSq() < 1e-6) _s.set(1, 0, 0); _s.normalize();
+    _u.crossVectors(_s, _d).normalize();
+    for (let k = 0; k < NP; k++) {
+      const s = k / NSEG, w = Math.sin(s * Math.PI) * amp, ph = s * 31.4 - t * 45, p = this.pts[k];
+      p.copy(A).addScaledVector(_d, L * s).addScaledVector(_s, Math.sin(ph) * w).addScaledVector(_u, Math.cos(ph) * w * 0.6);
+      p.y -= sag * 4 * s * (1 - s);
+    }
+    const P = this.pos;
+    for (let k = 0; k < NP; k++) {
+      _t.subVectors(this.pts[Math.min(k + 1, NSEG)], this.pts[Math.max(k - 1, 0)]).normalize();
+      if (Math.abs(_t.y) > 0.95) _u.set(1, 0, 0); else _u.set(0, 1, 0);
+      _s2.crossVectors(_t, _u).normalize(); _u2.crossVectors(_s2, _t);
+      const c = this.pts[k];
+      for (let a = 0; a < RAD; a++) {
+        const o = (k * RAD + a) * 3;
+        P[o] = c.x + _s2.x * COS[a] + _u2.x * SIN[a]; P[o + 1] = c.y + _s2.y * COS[a] + _u2.y * SIN[a]; P[o + 2] = c.z + _s2.z * COS[a] + _u2.z * SIN[a];
+      }
+    }
+    this.geo.attributes.position.needsUpdate = true;
+  }
+}
+
+/* ---------- kontrolcüler (getController + gamepad) ---------- */
+const handGeo = new THREE.SphereGeometry(0.035, 10, 8);
+const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)]);
+const laserMat = new THREE.LineBasicMaterial({ color: 0x66e6ff, transparent: true, opacity: 0.55, fog: false });
+const markGeo = new THREE.SphereGeometry(0.5, 8, 6), markMat = new THREE.MeshBasicMaterial({ color: 0x5dff9e, fog: false, depthTest: false });
+const HS = [];
+for (let i = 0; i < HANDS; i++) {
+  const ctrl = renderer.xr.getController(i); rig.add(ctrl);
+  const ball = new THREE.Mesh(handGeo, new THREE.MeshBasicMaterial({ color: i ? 0x1d4fd8 : 0xd4142b, fog: false })); ctrl.add(ball);
+  const laser = new THREE.Line(laserGeo, laserMat); laser.frustumCulled = false; laser.visible = false; ctrl.add(laser);
+  const marker = new THREE.Mesh(markGeo, markMat); marker.visible = false; marker.renderOrder = 10; marker.frustumCulled = false; scene.add(marker);
+  const h = { ctrl, laser, marker, src: null, hand: '', web: new Web(), grip: false, a: false, org: new THREE.Vector3(), dir: new THREE.Vector3(), t: -1 };
+  ctrl.addEventListener('connected', (e) => { h.src = e.data; h.hand = e.data.handedness; });
+  ctrl.addEventListener('disconnected', () => { h.src = null; h.hand = ''; h.grip = false; h.a = false; h.web.release(); laser.visible = false; });
+  HS.push(h);
+}
+
+/* ---------- şehir fiziği yardımcıları ---------- */
+function raycast(o, d, max) {
+  let best = max + 1;
+  for (let k = 0; k < NB; k++) {
+    const b = k * 5; let t0 = 0, t1 = best;
+    if (Math.abs(d.x) < 1e-8) { if (o.x < BOX[b] || o.x > BOX[b + 1]) continue; }
+    else { let a = (BOX[b] - o.x) / d.x, c = (BOX[b + 1] - o.x) / d.x; if (a > c) { const s = a; a = c; c = s; } if (a > t0) t0 = a; if (c < t1) t1 = c; if (t0 > t1) continue; }
+    if (Math.abs(d.y) < 1e-8) { if (o.y < 0 || o.y > BOX[b + 2]) continue; }
+    else { let a = (0 - o.y) / d.y, c = (BOX[b + 2] - o.y) / d.y; if (a > c) { const s = a; a = c; c = s; } if (a > t0) t0 = a; if (c < t1) t1 = c; if (t0 > t1) continue; }
+    if (Math.abs(d.z) < 1e-8) { if (o.z < BOX[b + 3] || o.z > BOX[b + 4]) continue; }
+    else { let a = (BOX[b + 3] - o.z) / d.z, c = (BOX[b + 4] - o.z) / d.z; if (a > c) { const s = a; a = c; c = s; } if (a > t0) t0 = a; if (c < t1) t1 = c; if (t0 > t1) continue; }
+    if (t0 > 0.01 && t0 < best) best = t0;
+  }
+  return best <= max ? best : -1;
+}
+
+const P = rig.position, V = new THREE.Vector3();
+let grounded = true, impact = 0, airCd = 0;
+function collide(h, r) {
+  let cx = P.x, cy = P.y + h, cz = P.z;
+  for (let k = 0; k < NB; k++) {
+    const b = k * 5;
+    if (cx < BOX[b] - r || cx > BOX[b + 1] + r || cz < BOX[b + 3] - r || cz > BOX[b + 4] + r || cy > BOX[b + 2] + r) continue;
+    const qx = Math.min(Math.max(cx, BOX[b]), BOX[b + 1]), qy = Math.min(Math.max(cy, 0), BOX[b + 2]), qz = Math.min(Math.max(cz, BOX[b + 3]), BOX[b + 4]);
+    const dx = cx - qx, dy = cy - qy, dz = cz - qz, d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= r * r) continue;
+    let nx = 0, ny = 0, nz = 0, pen;
+    if (d2 > 1e-8) { const d = Math.sqrt(d2); nx = dx / d; ny = dy / d; nz = dz / d; pen = r - d; }
+    else {
+      const l = cx - BOX[b], rt = BOX[b + 1] - cx, f = cz - BOX[b + 3], bk = BOX[b + 4] - cz, tp = BOX[b + 2] - cy, m = Math.min(l, rt, f, bk, tp);
+      if (m === tp) ny = 1; else if (m === l) nx = -1; else if (m === rt) nx = 1; else if (m === f) nz = -1; else nz = 1;
+      pen = m + r;
+    }
+    P.x += nx * pen; P.y += ny * pen; P.z += nz * pen; cx += nx * pen; cy += ny * pen; cz += nz * pen;
+    const vn = V.x * nx + V.y * ny + V.z * nz;
+    if (vn < 0) { const k2 = vn < -5 ? 1.3 : 1.0; V.x -= nx * vn * k2; V.y -= ny * vn * k2; V.z -= nz * vn * k2; if (-vn > impact) impact = -vn; }
+    if (ny > 0.7) grounded = true;
+  }
+}
+
+/* ---------- HUD (kafaya sabit FPS + hız) ---------- */
+const hc = document.createElement('canvas'); hc.width = 256; hc.height = 64;
+const hx = hc.getContext('2d'), htx = new THREE.CanvasTexture(hc);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.05), new THREE.MeshBasicMaterial({ map: htx, transparent: true, depthTest: false, fog: false }));
+hud.position.set(0, -0.22, -0.8); hud.renderOrder = 998; hud.frustumCulled = false; camera.add(hud);
+function drawHud(text, warn) {
+  hx.clearRect(0, 0, 256, 64); hx.fillStyle = warn ? 'rgba(140,0,0,0.7)' : 'rgba(0,0,0,0.55)'; hx.fillRect(0, 0, 256, 64);
+  hx.fillStyle = '#fff'; hx.font = 'bold 24px sans-serif'; hx.textAlign = 'center'; hx.fillText(text, 128, 40); htx.needsUpdate = true;
+}
+drawHud('Hazır');
+let hudF = 0, hudA = 0;
+
+/* ---------- ana adım ---------- */
+const look = new THREE.Vector3(), stick = { x: 0, y: 0 };
+
+function fireWeb(h) {
+  const web = h.web; if (web.state === 1) return;
+  SFX.thwip();
+  const t = raycast(h.org, h.dir, RANGE);
+  if (t > 0) {
+    _a.copy(h.org).addScaledVector(h.dir, t);
+    const dx = P.x - _a.x, dy = P.y + BODY_H - _a.y, dz = P.z - _a.z;
+    web.fire(_a, Math.max(6, Math.sqrt(dx * dx + dy * dy + dz * dz)), true);   // ropeLength = tutunma anındaki mesafe
+  } else { _a.copy(h.org).addScaledVector(h.dir, 30); web.fire(_a, 0, false); }
+}
+function letGo(h) {
+  const was = h.web.state === 1; h.web.release();
+  if (was && V.y > 1) { V.multiplyScalar(1.06); V.y += 2.5; }   // bırakırken fırlatma desteği
+}
+function haptic(h, s, ms) {
+  try {
+    const g = h.src && h.src.gamepad; if (!g) return;
+    if (g.hapticActuators && g.hapticActuators[0] && g.hapticActuators[0].pulse) g.hapticActuators[0].pulse(s, ms);
+    else if (g.vibrationActuator) g.vibrationActuator.playEffect('dual-rumble', { duration: ms, strongMagnitude: s, weakMagnitude: s });
+  } catch (e) { /* yok say */ }
+}
+
+function step(dt) {
+  // 1) gamepad: Grip = buttons[1], A/X = buttons[4], sol çubuk = axes[2..3]
+  stick.x = 0; stick.y = 0; let jump = false;
+  for (let i = 0; i < HANDS; i++) {
+    const h = HS[i]; let grip = false, a = false;
+    const gp = h.src && h.src.gamepad;
+    if (gp) {
+      const b = gp.buttons; grip = !!(b[1] && b[1].pressed); a = !!(b[4] && b[4].pressed);
+      if (h.hand === 'left' && gp.axes.length > 3) { stick.x = gp.axes[2] || 0; stick.y = gp.axes[3] || 0; }
+    }
+    h.org.copy(P).add(h.ctrl.position); h.dir.set(0, 0, -1).applyQuaternion(h.ctrl.quaternion);
+    if (grip && !h.grip) { SFX.init(); fireWeb(h); }
+    if (!grip && h.grip) letGo(h);
+    if (a && !h.a) { SFX.init(); jump = true; }
+    h.grip = grip; h.a = a;
+  }
+  const anyWeb = HS[0].web.state === 1 || HS[1].web.state === 1;
+
+  // 2) bakış yönü (renderer.xr.getCamera)
+  (renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).getWorldDirection(look);
+  if (!(look.lengthSq() > 0.5)) look.set(0, 0, -1);
+
+  airCd = Math.max(0, airCd - dt);
+  if (jump) {
+    if (grounded) { V.y = Math.max(V.y, 0) + 9; grounded = false; SFX.hop(); }
+    else if (anyWeb && airCd <= 0) { V.addScaledVector(look, 6); V.y += 4; airCd = 0.6; SFX.hop(); }
+  }
+
+  if (grounded) {                                  // yürüme + sürtünme
+    if (!anyWeb) { const f = Math.exp(-5 * dt); V.x *= f; V.z *= f; }
+    if (Math.hypot(stick.x, stick.y) > 0.1) {
+      const hl = Math.hypot(look.x, look.z) || 1, fx = look.x / hl, fz = look.z / hl, k = Math.min(1, 8 * dt);
+      V.x += ((fx * -stick.y - fz * stick.x) * 5 - V.x) * k; V.z += ((fz * -stick.y + fx * stick.x) * 5 - V.z) * k;
+    }
+  } else {                                         // arcade hava yönlendirmesi
+    const acc = anyWeb ? 17 : 8;
+    V.x += look.x * acc * dt; V.y += look.y * acc * 0.3 * dt; V.z += look.z * acc * dt;
+  }
+
+  // 3) sarkaç fiziği (alt adımlı)
+  const sp = V.length(), steps = Math.min(4, Math.max(1, Math.ceil(sp * dt / 0.35))), hs = dt / steps;
+  grounded = false; impact = 0;
+  for (let s = 0; s < steps; s++) {
+    V.y -= GRAV * hs; V.multiplyScalar(Math.exp(-0.05 * hs)); P.addScaledVector(V, hs);
+    for (let i = 0; i < HANDS; i++) {
+      const w = HS[i].web; if (w.state !== 1) continue;
+      w.len = Math.max(8, w.len - 3 * hs);          // çok hafif reel-in
+      const dx = P.x - w.anchor.x, dy = P.y + BODY_H - w.anchor.y, dz = P.z - w.anchor.z, dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
+      if (dist > w.len) {                           // ip gerildi: konumu çembere çek, radyal (dışa) hızı sıfırla
+        const nx = dx / dist, ny = dy / dist, nz = dz / dist, ex = dist - w.len;
+        P.x -= nx * ex; P.y -= ny * ex; P.z -= nz * ex;
+        const vr = V.x * nx + V.y * ny + V.z * nz;
+        if (vr > 0) { V.x -= nx * vr; V.y -= ny * vr; V.z -= nz * vr; }
+        w.slack = 0;
+      } else w.slack = w.len - dist;                // gevşek: sadece yerçekimi + momentum
+    }
+    collide(0.5, 0.4); collide(1.3, 0.4);
+    if (P.y < 0) { P.y = 0; if (V.y < 0) { if (-V.y > impact) impact = -V.y; V.y = 0; } grounded = true; }
+  }
+  const spd = V.length(); if (spd > MAXV) V.multiplyScalar(MAXV / spd);
+  if (P.x > BOUND) { P.x = BOUND; if (V.x > 0) V.x *= -0.3; } else if (P.x < -BOUND) { P.x = -BOUND; if (V.x < 0) V.x *= -0.3; }
+  if (P.z > BOUND) { P.z = BOUND; if (V.z > 0) V.z *= -0.3; } else if (P.z < -BOUND) { P.z = -BOUND; if (V.z < 0) V.z *= -0.3; }
+  if (impact > 4) { SFX.land(Math.min(1, impact / 25)); haptic(HS[0], 0.4, 40); haptic(HS[1], 0.4, 40); }
+  SFX.setWind(V.length());
+
+  // 4) görseller: ağ, lazer, hedef noktası (fizikten SONRA, güncel konumla)
+  for (let i = 0; i < HANDS; i++) {
+    const h = HS[i], web = h.web;
+    h.org.copy(P).add(h.ctrl.position);
+    web.update(dt, h.org);
+    if (web.justArrived) { web.justArrived = false; haptic(h, 0.9, 60); SFX.stick(); }
+    const live = !!h.src && h.ctrl.visible;
+    h.t = live && web.state !== 1 ? raycast(h.org, h.dir, RANGE) : -1;
+    h.laser.visible = live;
+    h.laser.scale.z = h.t > 0 ? h.t : 8;
+    if (h.t > 0) { h.marker.visible = true; h.marker.position.copy(h.org).addScaledVector(h.dir, h.t); h.marker.scale.setScalar(0.1 + h.t * 0.012); } else h.marker.visible = false;
+  }
+
+  // 5) HUD
+  hudF++; hudA += dt;
+  if (hudA >= 0.5) { drawHud(hudError || (Math.round(hudF / hudA) + ' FPS  ' + Math.round(V.length() * 3.6) + ' km/sa'), !!hudError); hudF = 0; hudA = 0; }
+}
+
+renderer.xr.addEventListener('sessionend', () => { for (let i = 0; i < HANDS; i++) HS[i].web.release(); V.set(0, 0, 0); });
+
+/* ---------- döngü ---------- */
+const clock = new THREE.Clock(); let errs = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1 / 30);
+  if (errs < 5 && dt > 0) {
+    try { step(dt); } catch (e) { errs++; fail('step: ' + e.message); }
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
